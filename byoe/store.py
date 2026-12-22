@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any, Sequence, Iterable, Sequence
 
 from .model import KIND_PROMPT, Session, Turn, build_turns
 
@@ -408,18 +408,27 @@ class Store:
     def cases(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM cases ORDER BY created_at DESC"))
 
-    def record_run(self, **kw: Any) -> None:
+    def record_run(self, **kw: Any) -> int:
+        """Insert one run and return its row id, so a bench can aggregate only its own."""
         cols = ("case_slug", "target", "model", "rep", "passed", "score", "checks", "cost",
                 "input_tokens", "output_tokens", "cache_read", "duration_ms", "n_tool_calls",
                 "status", "error", "trace_path", "started_at")
         kw.setdefault("started_at", now())
-        self.db.execute(
+        cur = self.db.execute(
             f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
             tuple(kw.get(c) for c in cols),
         )
         self.db.commit()
+        return int(cur.lastrowid or 0)
 
-    def runs(self, case_slug: str | None = None) -> list[sqlite3.Row]:
+    def runs(self, case_slug: str | None = None,
+             ids: Sequence[int] | None = None) -> list[sqlite3.Row]:
+        if ids is not None:
+            if not ids:
+                return []
+            marks = ",".join("?" * len(ids))
+            return list(self.db.execute(
+                f"SELECT * FROM runs WHERE id IN ({marks}) ORDER BY id", tuple(ids)))
         if case_slug:
             return list(self.db.execute(
                 "SELECT * FROM runs WHERE case_slug = ? ORDER BY id", (case_slug,)))

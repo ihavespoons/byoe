@@ -106,7 +106,7 @@ def cmd_findings(args: argparse.Namespace) -> int:
     if not rows:
         print("no findings; run `byoe index` first")
         return 0
-    report.console().print(report.findings_table(rows, args.limit))
+    report.console(stderr=bool(args.json)).print(report.findings_table(rows, args.limit))
     return 0
 
 
@@ -218,7 +218,7 @@ def _judge_for(args: argparse.Namespace) -> Judge | None:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    con = report.console()
+    con = report.console(stderr=bool(args.json))
     case_list = _load_cases(args.case)
     if not case_list:
         print(f"no cases matched {args.case!r}", file=sys.stderr)
@@ -242,7 +242,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
-    con = report.console()
+    # With --json, stdout carries the payload and nothing else.
+    con = report.console(stderr=bool(args.json))
     case_list = _load_cases(args.cases)
     if not case_list:
         print(f"no cases matched {args.cases!r}", file=sys.stderr)
@@ -281,8 +282,10 @@ def cmd_bench(args: argparse.Namespace) -> int:
 def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.Target], reps: int,
              judge: Judge | None, trace_dir: Path, args: argparse.Namespace
              ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    con = report.console()
+    # Under --json nothing but JSON may reach stdout, so progress goes to stderr.
+    con = report.console(stderr=bool(getattr(args, "json", False)))
     details: list[dict[str, Any]] = []
+    run_ids: list[int] = []
     with _store(args) as st:
         for case in case_list:
             for target in target_list:
@@ -296,27 +299,32 @@ def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.
                         case.checks, result.session.events, judge=judge,
                         cost_usd=cost, duration_ms=result.duration_ms,
                         workspace=str(result.workspace),
+                        run_error=result.error or (
+                            f"exit {result.exit_code}" if result.exit_code not in (0, None) else ""),
                     )
-                    failed = [r for r in verdict.results if not r.passed]
+                    # Serialised once, from the verdict, so the JSON detail and the
+                    # stored `checks` column cannot drift apart.
+                    checks_json = verdict.as_list()
+                    failed = [r for r in checks_json if not r["passed"]]
                     usage = result.session.usage
-                    st.record_run(
+                    run_ids.append(st.record_run(
                         case_slug=case.slug, target=target.harness, model=target.model, rep=rep,
                         passed=1 if verdict.passed else 0, score=verdict.score,
-                        checks=json.dumps(verdict.as_list(), ensure_ascii=False),
+                        checks=json.dumps(checks_json, ensure_ascii=False),
                         cost=cost, input_tokens=usage.input, output_tokens=usage.output,
                         cache_read=usage.cache_read, duration_ms=result.duration_ms,
                         n_tool_calls=len([e for e in result.session.events if e.kind == "tool_call"]),
                         status="ok" if result.exit_code == 0 else f"exit {result.exit_code}",
                         error=result.error or None, trace_path=str(result.stdout_path),
-                    )
+                    ))
                     details.append({
                         "case": case.slug,
                         "target": target.label,
                         "rep": rep,
                         "passed": verdict.passed,
                         "score": verdict.score,
-                        "checks": verdict.as_list(),
-                        "failed_checks": [r for r in verdict.as_list() if not r["passed"]],
+                        "checks": checks_json,
+                        "failed_checks": failed,
                         "cost": cost,
                         "duration_ms": result.duration_ms,
                         "exit_code": result.exit_code,
@@ -325,66 +333,14 @@ def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.
                     })
                     if not args.keep_workspace:
                         shutil.rmtree(result.workspace, ignore_errors=True)
-        aggregates = report.aggregate_runs(st.runs())
-    wanted = {c.slug for c in case_list}
-    return [a for a in aggregates if a["case"] in wanted], details
-
-
-def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.Target], reps: int,
-             judge: Judge | None, trace_dir: Path, args: argparse.Namespace
-             ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    con = report.console()
-    details: list[dict[str, Any]] = []
-    with _store(args) as st:
-        for case in case_list:
-            for target in target_list:
-                for rep in range(1, reps + 1):
-                    con.print(f"[dim]run[/dim] {case.slug} · {target.label} · rep {rep}")
-                    result = targets.run_case(case, target, trace_dir)
-                    cost = result.cost
-                    if cost is None:
-                        cost = pricing.estimate([target.model], result.session.usage)
-                    verdict = checks.run_checks(
-                        case.checks, result.session.events, judge=judge,
-                        cost_usd=cost, duration_ms=result.duration_ms,
-                        workspace=str(result.workspace),
-                    )
-                    failed = [r for r in verdict.results if not r.passed]
-                    usage = result.session.usage
-                    st.record_run(
-                        case_slug=case.slug, target=target.harness, model=target.model, rep=rep,
-                        passed=1 if verdict.passed else 0, score=verdict.score,
-                        checks=json.dumps(verdict.as_list(), ensure_ascii=False),
-                        cost=cost, input_tokens=usage.input, output_tokens=usage.output,
-                        cache_read=usage.cache_read, duration_ms=result.duration_ms,
-                        n_tool_calls=len([e for e in result.session.events if e.kind == "tool_call"]),
-                        status="ok" if result.exit_code == 0 else f"exit {result.exit_code}",
-                        error=result.error or None, trace_path=str(result.stdout_path),
-                    )
-                    details.append({
-                        "case": case.slug,
-                        "target": target.label,
-                        "rep": rep,
-                        "passed": verdict.passed,
-                        "score": verdict.score,
-                        "checks": verdict.as_list(),
-                        "failed_checks": [r for r in verdict.as_list() if not r["passed"]],
-                        "cost": cost,
-                        "duration_ms": result.duration_ms,
-                        "exit_code": result.exit_code,
-                        "error": result.error,
-                        "trace": str(result.stdout_path),
-                    })
-                    if not args.keep_workspace:
-                        shutil.rmtree(result.workspace, ignore_errors=True)
-        aggregates = report.aggregate_runs(st.runs())
+        aggregates = report.aggregate_runs(st.runs(ids=run_ids))
     wanted = {c.slug for c in case_list}
     return [a for a in aggregates if a["case"] in wanted], details
 
 
 # ---------------------------------------------------------------------- cost
 def cmd_cost(args: argparse.Namespace) -> int:
-    con = report.console()
+    con = report.console(stderr=bool(args.json))
     with _store(args) as st:
         rows = st.cost_rollup(args.group_by)
     if args.json:
@@ -429,7 +385,7 @@ def cmd_mcp(args: argparse.Namespace) -> int:
 
 
 def cmd_search(args: argparse.Namespace) -> int:
-    con = report.console()
+    con = report.console(stderr=bool(args.json))
     with _store(args) as st:
         rows = st.search(args.query, args.limit)
     if args.json:

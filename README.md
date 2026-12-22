@@ -109,6 +109,10 @@ Check types: `llm_judge`, `must_contain`, `must_not_contain`, `tool_not_used`,
 `max_duration_s`, `files_changed_max`, `shell_expect` (runs a command in the
 workspace, exit 0 passes).
 
+Every numeric limit is the `max` key — `{type: cost_max_usd, max: 0.25}`, not
+`value`. An `llm_judge` check with no judge configured is **skipped** (weight 0),
+not failed, so `--no-judge` runs report a real score instead of a false 0%.
+
 ## Targets and the judge
 
 Targets are `harness:model`:

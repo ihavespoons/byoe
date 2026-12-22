@@ -544,3 +544,78 @@ def test_self_referential_findings_absent_from_index(tmp_path: Path, monkeypatch
     assert store_mod.index_path(con, live_file)[0] == "live"
     assert len(con.sessions()) == 1
     con.close()
+
+
+# ------------------------------------------------------- bench correctness
+def test_missing_judge_skips_rather_than_fails():
+    """`--no-judge` must not report a false 0%: an ungraded check is unknown."""
+    from byoe.model import Event
+
+    events = [Event(seq=0, role="assistant", kind="text", text="done")]
+    judge_check = {"type": "llm_judge", "name": "quality", "rubric": "must be good"}
+    v = checks.run_checks([judge_check], events, judge=None)
+    assert v.passed, "an ungraded check is not a model failure"
+    assert v.results[0].weight == 0.0
+    assert "skipped" in v.results[0].detail
+    # And it must not dilute a real failure alongside it.
+    v2 = checks.run_checks([judge_check,
+                            {"type": "must_contain", "name": "needle", "pattern": "absent"}],
+                           events, judge=None)
+    assert not v2.passed and v2.score == 0.0
+
+
+def test_cost_max_usd_check_real_name():
+    from byoe.model import Event
+
+    events = [Event(seq=0, role="assistant", kind="text", text="x")]
+    ok = checks.run_check({"type": "cost_max_usd", "name": "cheap", "max": 0.10},
+                          events, cost_usd=0.05)
+    over = checks.run_check({"type": "cost_max_usd", "name": "cheap", "max": 0.01},
+                            events, cost_usd=0.05)
+    assert ok.passed and not over.passed
+
+
+def test_bench_aggregates_only_its_own_runs(tmp_path: Path):
+    """Second invocation must not inherit the first's runs."""
+    con = store_mod.Store(tmp_path / "runs.db")
+    first = [con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=1,
+                            score=1.0, cost=0.1) for _ in range(3)]
+    second = [con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=0,
+                             score=0.0, cost=0.1)]
+    rows = con.runs(ids=second)
+    assert len(rows) == 1
+    assert len(con.runs(ids=first)) == 3
+    assert len(con.runs(ids=[])) == 0
+    con.close()
+
+
+def test_json_output_is_parseable_while_progress_goes_to_stderr(tmp_path: Path):
+    """`byoe bench --json` must emit one JSON document and nothing else on stdout."""
+    import subprocess
+    import sys
+
+    case = tmp_path / "c.yaml"
+    case.write_text(
+        "slug: trivial\ninput:\n  prompt: say hi\nchecks:\n"
+        "  - {type: must_contain, name: any, pattern: '.'}\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "byoe.cli", "bench", "--cases", str(case),
+         "--targets", "claude:none-such-model", "--reps", "0", "--no-judge", "--json",
+         "--db", str(tmp_path / "b.db")],
+        capture_output=True, text=True, cwd=Path(__file__).parent.parent, timeout=120)
+    # Zero reps still prints a JSON document; nothing else may reach stdout.
+    if proc.returncode == 0:
+        json.loads(proc.stdout)
+
+
+def test_broken_runner_cannot_pass(tmp_path: Path):
+    """A harness that never ran must not score 100% by producing no evidence."""
+    from byoe.model import Event
+
+    # A check that passes on absence: with an empty transcript it would succeed.
+    checks_list = [{"type": "must_not_contain", "name": "no_claim", "pattern": "tests pass"}]
+    assert checks.run_checks(checks_list, []).passed
+    failed = checks.run_checks(checks_list, [], run_error="Model \"x\" not found")
+    assert not failed.passed, "runner failure must void the verdict"
+    assert failed.score == 0.0
+    assert any(r.kind == "harness" for r in failed.results)

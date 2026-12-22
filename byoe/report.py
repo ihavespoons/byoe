@@ -17,8 +17,9 @@ __all__ = ["Console", "Table", "console", "findings_table", "findings_markdown",
 SEV_LABEL = {1: "low", 2: "med", 3: "high"}
 
 
-def console() -> Console:
-    return Console()
+def console(stderr: bool = False) -> Console:
+    """Shared console. `stderr=True` keeps machine-readable stdout clean."""
+    return Console(stderr=stderr)
 
 
 def findings_table(rows: Sequence[Any], limit: int = 50) -> Table:

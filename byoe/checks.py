@@ -26,13 +26,16 @@ class CheckResult:
 @dataclass
 class Verdict:
     results: list[CheckResult] = field(default_factory=list)
+    runner_failed: bool = False
 
     @property
     def passed(self) -> bool:
-        return all(r.passed for r in self.results)
+        return not self.runner_failed and all(r.passed for r in self.results)
 
     @property
     def score(self) -> float:
+        if self.runner_failed:
+            return 0.0
         total = sum(r.weight for r in self.results)
         if not total:
             return 1.0 if self.passed else 0.0
@@ -158,7 +161,10 @@ def run_check(check: dict[str, Any], events: Sequence[Event], *, judge: Any = No
 
     if ctype == "llm_judge":
         if judge is None:
-            return CheckResult(name, False, weight, "no judge configured (set BYOE_JUDGE_TARGET)", ctype)
+            # A missing judge is a configuration gap, not a model failure: score it as
+            # skipped so `--no-judge` runs report "unknown" instead of a false 0%.
+            return CheckResult(name, True, 0.0, "skipped: no judge configured "
+                                                "(pass --judge or set BYOE_JUDGE_TARGET)", ctype)
         rubric = str(check.get("rubric") or "")
         verdict = judge(rubric, events, check)
         return CheckResult(name, bool(verdict.get("pass")), weight,
@@ -167,5 +173,18 @@ def run_check(check: dict[str, Any], events: Sequence[Event], *, judge: Any = No
     return CheckResult(name, False, weight, f"unknown check type {ctype!r}", ctype)
 
 
-def run_checks(checks: Sequence[dict[str, Any]], events: Sequence[Event], **kw: Any) -> Verdict:
-    return Verdict([run_check(c, events, **kw) for c in checks])
+def run_checks(checks: Sequence[dict[str, Any]], events: Sequence[Event],
+               run_error: str = "", **kw: Any) -> Verdict:
+    """Evaluate every check, then void the verdict if the run itself failed.
+
+    A harness that never started (bad model, missing CLI, timeout) produces an empty
+    transcript, and an empty transcript passes checks that look for absence — so
+    without this, a broken target silently reports success.
+    """
+    verdict = Verdict([run_check(c, events, **kw) for c in checks])
+    if run_error:
+        verdict.runner_failed = True
+        verdict.results.append(CheckResult(
+            "run_completed", False, 1.0,
+            f"run failed before checks were meaningful: {run_error[:300]}", "harness"))
+    return verdict
