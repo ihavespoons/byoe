@@ -26,6 +26,7 @@ class Entry:
     pass_rate: float
     score: float
     cost_per_run: float
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @classmethod
     def from_aggregate(cls, row: dict[str, Any]) -> "Entry":
@@ -36,12 +37,20 @@ class Entry:
             pass_rate=float(row.get("pass_rate") or 0.0),
             score=float(row.get("score") or 0.0),
             cost_per_run=float(row.get("cost_per_run") or 0.0),
+            checks={str(k): dict(v) for k, v in (row.get("checks") or {}).items()},
         )
 
     def as_dict(self) -> dict[str, Any]:
-        return {"target": self.target, "case": self.case, "runs": self.runs,
-                "pass_rate": round(self.pass_rate, 4), "score": round(self.score, 4),
-                "cost_per_run": round(self.cost_per_run, 6)}
+        out: dict[str, Any] = {
+            "target": self.target, "case": self.case, "runs": self.runs,
+            "pass_rate": round(self.pass_rate, 4), "score": round(self.score, 4),
+            "cost_per_run": round(self.cost_per_run, 6)}
+        if self.checks:
+            out["checks"] = {name: {"kind": c.get("kind", ""),
+                                    "rate": round(float(c.get("rate") or 0.0), 4),
+                                    "passed": c.get("passed", 0), "total": c.get("total", 0)}
+                             for name, c in sorted(self.checks.items())}
+        return out
 
 
 @dataclass
@@ -92,6 +101,7 @@ class Baseline:
                 target=str(e["target"]), case=str(e["case"]), runs=int(e.get("runs") or 0),
                 pass_rate=float(e.get("pass_rate") or 0.0), score=float(e.get("score") or 0.0),
                 cost_per_run=float(e.get("cost_per_run") or 0.0),
+                checks={str(k): dict(v) for k, v in (e.get("checks") or {}).items()},
             ) for e in raw.get("entries") or []},
         )
 
@@ -106,6 +116,68 @@ class Tolerances:
     # Absolute floor, independent of the baseline.
     min_pass_rate: float = 0.0
     ignore_cost: bool = False
+    # Per-check pass-rate drop allowed (0 = any drop in a named check is reported).
+    max_check_drop: float = 0.0
+    # Fail the gate on a per-check regression even when case-level rates hold.
+    fail_on_check_drop: bool = True
+
+
+@dataclass
+class CheckDelta:
+    """One named check inside one case: what a regression is actually about."""
+    name: str
+    kind: str
+    verdict: str  # ok | regressed | improved | new | missing
+    before_rate: float | None
+    after_rate: float | None
+    detail: str = ""
+
+    @property
+    def delta(self) -> float | None:
+        if self.before_rate is None or self.after_rate is None:
+            return None
+        return self.after_rate - self.before_rate
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "kind": self.kind, "verdict": self.verdict,
+                "before_rate": self.before_rate, "after_rate": self.after_rate,
+                "delta": self.delta, "detail": self.detail}
+
+
+def diff_checks(before: dict[str, dict[str, Any]] | None,
+                after: dict[str, dict[str, Any]] | None,
+                max_drop: float = 0.0) -> list[CheckDelta]:
+    """Compare per-check pass rates, naming each check that moved.
+
+    A check that went from 5/5 to 0/5 is the regression; `max_drop` allows a little
+    flakiness (0 means any drop counts). Checks missing from either side are called
+    out: a check that vanished from a case is as suspicious as a deleted case.
+    """
+    before = before or {}
+    after = after or {}
+    out: list[CheckDelta] = []
+    for name in sorted(set(before) | set(after)):
+        b, a = before.get(name), after.get(name)
+        if b is None:
+            out.append(CheckDelta(name, str((a or {}).get("kind") or ""), "new",
+                                  None, float((a or {}).get("rate") or 0.0),
+                                  str((a or {}).get("detail") or "")[:200]))
+            continue
+        if a is None:
+            out.append(CheckDelta(name, str(b.get("kind") or ""), "missing",
+                                  float(b.get("rate") or 0.0), None, ""))
+            continue
+        brate, arate = float(b.get("rate") or 0.0), float(a.get("rate") or 0.0)
+        drop = brate - arate
+        if drop > max_drop + 1e-9:
+            verdict = "regressed"
+        elif arate > brate + 1e-9:
+            verdict = "improved"
+        else:
+            verdict = "ok"
+        out.append(CheckDelta(name, str(a.get("kind") or b.get("kind") or ""), verdict,
+                              brate, arate, str(a.get("detail") or "")[:200]))
+    return out
 
 
 @dataclass
@@ -116,6 +188,11 @@ class Delta:
     reasons: list[str]
     before: Entry | None
     after: Entry | None
+    checks: list[CheckDelta] = field(default_factory=list)
+
+    @property
+    def failed_checks(self) -> list[CheckDelta]:
+        return [c for c in self.checks if c.verdict in ("regressed", "missing")]
 
     @property
     def pass_delta(self) -> float | None:
@@ -143,6 +220,8 @@ class Delta:
             "after": self.after.as_dict() if self.after else None,
             "pass_delta": self.pass_delta, "score_delta": self.score_delta,
             "cost_delta_pct": self.cost_delta_pct,
+            "failed_checks": [c.as_dict() for c in self.failed_checks],
+            "checks": [c.as_dict() for c in self.checks],
         }
 
 
@@ -218,12 +297,24 @@ def compare(baseline: Baseline, current: Sequence[dict[str, Any]],
         if tol.min_pass_rate and now.pass_rate < tol.min_pass_rate:
             reasons.append(f"pass rate {now.pass_rate:.0%} below floor {tol.min_pass_rate:.0%}")
 
+        # Per-check detail: name the rubric line, not just the case.
+        check_deltas = diff_checks(before.checks, now.checks, tol.max_check_drop)
+        broken = [c for c in check_deltas if c.verdict in ("regressed", "missing")]
+        if broken and tol.fail_on_check_drop:
+            for c in broken:
+                if c.verdict == "missing":
+                    reasons.append(f"check {c.name!r} disappeared from the case")
+                else:
+                    why = f" — {c.detail}" if c.detail else ""
+                    reasons.append(
+                        f"check {c.name!r} {c.before_rate:.0%} -> {c.after_rate:.0%}{why}")
+
         if reasons:
             verdict = "regressed"
         elif (now.pass_rate > before.pass_rate + 1e-9
               or now.score > before.score + 1e-9
               or cost_rise < -0.05):
             verdict = "improved"
-        deltas.append(Delta(target, case, verdict, reasons, before, now))
+        deltas.append(Delta(target, case, verdict, reasons, before, now, check_deltas))
 
     return GateReport(baseline=baseline, deltas=deltas, tolerances=tol)

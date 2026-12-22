@@ -69,6 +69,30 @@ Verdicts are `ok`, `improved`, `regressed`, `new` (case absent from baseline) an
 `missing`. A **missing** case fails the gate: deleting a case is the quietest way
 to make a suite look healthy. New cases are reported but do not fail.
 
+### Per-check detail
+
+A case-level score hides which rule broke. `gate` also diffs every named check's
+pass rate per rep, so a regression names the rubric line and quotes its failure
+detail:
+
+```
+│ ✗ regressed │ claude:claude-haiku-5-5 │ per-check-demo │ 0% → 0% │ 0.50 → 0.00 │ says_alpha 100%→0% │
+```
+
+That row is the point: the case pass rate did not move, so a pass-rate-only gate
+would have called it fine. A check moving is enough to fail.
+
+| flag | default | meaning |
+|---|---|---|
+| `--max-check-drop` | `0` | per-check pass-rate drop allowed (reps make this useful: 4/5 vs 5/5 is flaky, not broken) |
+| `--observe-checks` | off | report per-check regressions without failing the gate |
+
+A check that **disappears** from a case fails the gate, same reasoning as a
+deleted case. Per-check rates are stored per rep (a check passing 3 of 5 reps is
+`0.6`) and travel inside baseline JSON, so a committed snapshot remembers which
+rubric lines were healthy. `--json` exposes `failed_checks` per delta for
+automation.
+
 ```bash
 byoe baselines                  # list; --remove NAME
 byoe gate --baseline ci-2026-12 --save-baseline ci-2026-12   # accept current as new baseline
@@ -185,7 +209,7 @@ cheaper model is actually cheaper.
 | piece | why |
 |---|---|
 | **Finding clustering** | group the same failure across sessions before drafting, so one case covers forty transcripts |
-| **Per-check gate detail** | `gate` compares pass rate and score; wire it down to individual check names so a regression names the failing rubric |
+| **Rubric quality scoring** | per-check rates show *which* rule broke, not whether the rubric was strict enough to detect the failure in the first place |
 | **More harnesses** | Codex (`~/.codex/sessions`), opencode, Cursor: adapters are ~200 lines each behind `model.Session` |
 | **Finding dedupe / clustering** | the same failure recurs across sessions; cluster by embedding so you draft one case, not forty |
 | **Rubric review UI** | `byoe cases --edit` with the evidence beside the rubric, since rubric quality is where evals go wrong |

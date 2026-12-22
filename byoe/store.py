@@ -9,11 +9,11 @@ import os
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Sequence, Iterable, Sequence
+from typing import Any, Iterable, Sequence, Iterable, Sequence
 
 from .model import KIND_PROMPT, Session, Turn, build_turns
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -142,9 +142,11 @@ CREATE TABLE IF NOT EXISTS runs (
   status      TEXT,
   error       TEXT,
   trace_path  TEXT,
-  started_at  TEXT
+  started_at  TEXT,
+  batch       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_case ON runs(case_slug, target);
+CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch);
 
 -- Named baselines live in the same DB so `gate` works without a checked-in file.
 CREATE TABLE IF NOT EXISTS baselines (
@@ -172,6 +174,41 @@ def session_cost(session: Session) -> float | None:
     if reported:
         return float(reported)
     return pricing.estimate(session.models, session.usage)
+
+
+def _target_label(harness: str, model: str | None) -> str:
+    """`claude` + `haiku` -> `claude:haiku`; the label every table and baseline uses."""
+    return f"{harness}:{model}" if model else harness
+
+
+def merge_checks(blobs: Iterable[Any]) -> dict[str, dict[str, Any]]:
+    """Collapse per-rep check results into a pass rate per check name.
+
+    A check that passes 3 of 5 reps is 0.6, not "passed": the rate is what makes a
+    flaky rubric line visible in a gate instead of hiding behind a boolean.
+    """
+    counts: dict[str, dict[str, Any]] = {}
+    for blob in blobs:
+        if not blob:
+            continue
+        try:
+            items = json.loads(blob) if isinstance(blob, (str, bytes)) else blob
+        except (json.JSONDecodeError, TypeError):
+            continue
+        for item in items or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("kind") or "?")
+            slot = counts.setdefault(name, {"kind": item.get("kind") or "",
+                                            "passed": 0, "total": 0, "detail": ""})
+            slot["total"] += 1
+            if item.get("passed"):
+                slot["passed"] += 1
+            elif not slot["detail"]:
+                slot["detail"] = str(item.get("detail") or "")[:200]
+    return {name: {"kind": v["kind"], "rate": v["passed"] / v["total"],
+                   "passed": v["passed"], "total": v["total"], "detail": v["detail"]}
+            for name, v in counts.items() if v["total"]}
 
 
 def now() -> str:
@@ -416,37 +453,36 @@ class Store:
         return list(self.db.execute("SELECT * FROM cases ORDER BY created_at DESC"))
 
     def latest_runs(self) -> list[dict[str, Any]]:
-        """Aggregate the newest bench session per target x case.
+        """Aggregate the newest bench invocation per target x case.
 
-        A "session" is everything sharing the latest `started_at` batch: runs are
-        inserted per case as they finish, so the batch timestamp groups them.
+        Runs are grouped by their `batch` id, not by timestamp: a suite takes
+        minutes, so `started_at` differs across the cases of one invocation and
+        would split a single bench into fragments.
         """
         rows = self.db.execute(
-            """
-            SELECT case_slug, target, model, started_at FROM runs
-            ORDER BY id DESC
-            """
+            "SELECT case_slug, target, model, batch FROM runs ORDER BY id DESC"
         ).fetchall()
-        newest: dict[tuple[str, str], str] = {}
+        newest: dict[tuple[str, str], tuple[str, str]] = {}
         for r in rows:
-            key = (f"{r['target']}:{r['model']}" if r["model"] else r["target"],
-                   r["case_slug"])
-            newest.setdefault(key, r["started_at"])
+            key = (_target_label(r["target"], r["model"]), r["case_slug"])
+            # Rows arrive newest-first, so the first batch seen for a key is current.
+            newest.setdefault(key, (r["batch"] or r["status"] or "", r["target"]))
         out: list[dict[str, Any]] = []
-        for (target, case), stamp in newest.items():
-            batch = self.db.execute(
-                """SELECT COUNT(*) n, SUM(passed) ok, AVG(score) score, AVG(cost) cost
-                   FROM runs WHERE case_slug = ? AND started_at = ?
-                     AND (? = target OR target || ':' || model = ?)""",
-                (case, stamp, target, target),
-            ).fetchone()
-            if not batch or not batch["n"]:
+        for (target, case), (batch, harness) in newest.items():
+            rows_n = self.db.execute(
+                """SELECT passed, score, cost, checks FROM runs
+                   WHERE case_slug = ? AND COALESCE(batch, '') = ?
+                     AND (? = model OR ? = target || ':' || model)""",
+                (case, batch, target, target),
+            ).fetchall()
+            if not rows_n:
                 continue
             out.append({
-                "target": target, "case": case, "runs": int(batch["n"]),
-                "pass_rate": (batch["ok"] or 0) / batch["n"],
-                "score": float(batch["score"] or 0.0),
-                "cost_per_run": float(batch["cost"] or 0.0),
+                "target": target, "case": case, "runs": len(rows_n),
+                "pass_rate": sum(1 for r in rows_n if r["passed"]) / len(rows_n),
+                "score": sum(float(r["score"] or 0) for r in rows_n) / len(rows_n),
+                "cost_per_run": sum(float(r["cost"] or 0) for r in rows_n) / len(rows_n),
+                "checks": merge_checks(r["checks"] for r in rows_n),
             })
         return out
 
@@ -475,7 +511,7 @@ class Store:
         """Insert one run and return its row id, so a bench can aggregate only its own."""
         cols = ("case_slug", "target", "model", "rep", "passed", "score", "checks", "cost",
                 "input_tokens", "output_tokens", "cache_read", "duration_ms", "n_tool_calls",
-                "status", "error", "trace_path", "started_at")
+                "status", "error", "trace_path", "started_at", "batch")
         kw.setdefault("started_at", now())
         cur = self.db.execute(
             f"INSERT INTO runs ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",

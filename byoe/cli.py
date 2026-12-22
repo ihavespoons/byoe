@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import glob as globmod
 import json
+import os
 import shutil
 import statistics
 import sys
@@ -331,6 +332,7 @@ def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.
     con = report.console(stderr=bool(getattr(args, "json", False)))
     details: list[dict[str, Any]] = []
     run_ids: list[int] = []
+    batch = store_mod.now() + f"-{os.getpid()}"
     with _store(args) as st:
         for case in case_list:
             for target in target_list:
@@ -353,6 +355,7 @@ def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.
                     failed = [r for r in checks_json if not r["passed"]]
                     usage = result.session.usage
                     run_ids.append(st.record_run(
+                        batch=batch,
                         case_slug=case.slug, target=target.harness, model=target.model, rep=rep,
                         passed=1 if verdict.passed else 0, score=verdict.score,
                         checks=json.dumps(checks_json, ensure_ascii=False),
@@ -390,6 +393,8 @@ def _tolerances(args: argparse.Namespace) -> gate.Tolerances:
         max_cost_rise=args.max_cost_rise,
         min_pass_rate=args.min_pass_rate,
         ignore_cost=args.ignore_cost,
+        max_check_drop=getattr(args, "max_check_drop", 0.0),
+        fail_on_check_drop=not getattr(args, "observe_checks", False),
     )
 
 
@@ -644,6 +649,10 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--min-pass-rate", type=float, default=0.0,
                    help="absolute floor regardless of baseline")
     g.add_argument("--ignore-cost", action="store_true")
+    g.add_argument("--max-check-drop", type=float, default=0.0,
+                   help="allowed per-check pass-rate drop (default 0: any drop counts)")
+    g.add_argument("--observe-checks", action="store_true",
+                   help="report per-check regressions without failing the gate")
     g.add_argument("--json", action="store_true")
     g.add_argument("--report", help="write a markdown gate report")
     g.add_argument("--save-baseline", help="update the baseline with this run instead")

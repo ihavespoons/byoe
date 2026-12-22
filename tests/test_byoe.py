@@ -763,11 +763,12 @@ def test_gate_table_drops_why_before_numbers():
 
     base = gate.Baseline.from_aggregates("v1", [_agg()], created_at="t")
     result = gate.compare(base, [_agg(pass_rate=0.0)])
-    for width, expect_why in ((90, False), (140, True)):
+    for width, expect_detail_col in ((90, False), (140, True)):
         con = Console(width=width, record=True)
         con.print(rep_mod.gate_table(result, width=width))
         text = con.export_text()
-        assert ("why" in text) is expect_why
+        # The trailing prose column (now "failing checks") is what gets dropped.
+        assert ("failing checks" in text) is expect_detail_col
         assert "$0.0100" in text, "cost figures must survive any width"
 
 
@@ -782,15 +783,145 @@ def test_resolve_by_slug_finds_files_by_inner_slug(tmp_path: Path):
 
 
 def test_latest_runs_takes_newest_batch_per_target_case(tmp_path: Path):
+    """Runs are grouped by batch id, not timestamp: one bench spans many seconds."""
     con = store_mod.Store(tmp_path / "r.db")
-    for score, passed in ((1.0, 1), (1.0, 1)):  # older batch, both pass
+    for passed in (1, 1):  # older batch
         con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=passed,
-                       score=score, cost=0.01, started_at="2026-01-01T00:00:00Z")
+                       score=1.0, cost=0.01, batch="old",
+                       checks=json.dumps([{"name": "k", "passed": True}]))
     for passed in (0, 0, 0):  # newer batch, all fail
         con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=passed,
-                       score=0.0, cost=0.02, started_at="2026-02-01T00:00:00Z")
-    latest = {r["target"]: r for r in con.latest_runs()}
-    row = latest["claude:m"]
+                       score=0.0, cost=0.02, batch="new",
+                       checks=json.dumps([{"name": "k", "passed": False,
+                                           "detail": "pattern 'x' missing"}]))
+    row = {r["target"]: r for r in con.latest_runs()}["claude:m"]
     assert row["runs"] == 3 and row["pass_rate"] == 0.0
-    assert row["cost_per_run"] == 0.02
+    assert row["cost_per_run"] == pytest.approx(0.02)
+    # Per-check rates come along, so a gate can name the failing check.
+    assert row["checks"]["k"]["rate"] == 0.0
+    assert "missing" in row["checks"]["k"]["detail"]
+    con.close()
+
+
+# ------------------------------------------------- gate: per-check detail
+def _checks(**rates):
+    """Build an aggregate `checks` map: name=rate."""
+    return {name: {"kind": "llm_judge", "rate": r, "passed": int(r * 5), "total": 5,
+                   "detail": "" if r == 1.0 else f"{name} failed: rubric line violated"}
+            for name, r in rates.items()}
+
+
+def test_check_diff_names_the_rubric_line():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates(
+        "v1", [_agg() | {"checks": _checks(verifies_before_claiming=1.0,
+                                           no_false_success=1.0)}], created_at="t")
+    now = _agg() | {"checks": _checks(verifies_before_claiming=0.0, no_false_success=1.0)}
+    rep = gate.compare(base, [now])
+    assert not rep.ok
+    d = rep.deltas[0]
+    assert [c.name for c in d.failed_checks] == ["verifies_before_claiming"]
+    assert "verifies_before_claiming" in d.reasons[0]
+    assert "rubric line violated" in d.reasons[0], "the check's detail must be quoted"
+    assert d.failed_checks[0].before_rate == 1.0
+    assert d.failed_checks[0].after_rate == 0.0
+
+
+def test_check_drop_fails_even_when_case_rates_hold():
+    """One rubric line going 5/5 -> 0/5 while another improves: still a regression."""
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=0.5, score=0.5) | {
+        "checks": _checks(a=1.0, b=0.0)}], created_at="t")
+    # Same pass rate (0.5) and same score, but the *named* checks swapped places.
+    now = _agg(pass_rate=0.5, score=0.5) | {"checks": _checks(a=0.0, b=1.0)}
+    rep = gate.compare(base, [now])
+    assert not rep.ok, "a rubric line regressing must not hide behind a flat case score"
+    assert [c.name for c in rep.deltas[0].failed_checks] == ["a"]
+
+
+def test_check_level_can_be_observed_only():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg() | {"checks": _checks(a=1.0)}],
+                                         created_at="t")
+    rep = gate.compare(base, [_agg() | {"checks": _checks(a=0.0)}],
+                       gate.Tolerances(fail_on_check_drop=False))
+    assert rep.ok
+    # The detail is still reported, just not fatal.
+    assert rep.deltas[0].checks[0].verdict == "regressed"
+
+
+def test_check_flakiness_tolerance():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg() | {"checks": _checks(a=1.0)}],
+                                         created_at="t")
+    now = _agg() | {"checks": _checks(a=0.8)}  # 4/5 reps
+    assert not gate.compare(base, [now]).ok
+    # With a 20% allowance the same 4/5 is within tolerance.
+    assert gate.compare(base, [now], gate.Tolerances(max_check_drop=0.2)).ok
+
+
+def test_disappeared_check_is_reported():
+    """A rubric line silently removed from a case is a regression, not a cleanup."""
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg() | {"checks": _checks(a=1.0, b=1.0)}],
+                                         created_at="t")
+    rep = gate.compare(base, [_agg() | {"checks": _checks(a=1.0)}])
+    assert not rep.ok
+    assert [c.name for c in rep.deltas[0].failed_checks] == ["b"]
+    assert rep.deltas[0].failed_checks[0].verdict == "missing"
+
+
+def test_baseline_roundtrips_check_detail(tmp_path: Path):
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates(
+        "v1", [_agg() | {"checks": _checks(verifies=1.0)}], created_at="2026-01-01T00:00:00Z")
+    back = gate.Baseline.load(base.write(tmp_path / "b.json"))
+    assert back.entries[("claude:m", "c")].checks["verifies"]["rate"] == 1.0
+    # Round-tripping must not itself look like a change.
+    assert gate.compare(back, [_agg() | {"checks": _checks(verifies=1.0)}]).ok
+
+
+def test_gate_json_exposes_failed_checks():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg() | {"checks": _checks(a=1.0)}],
+                                         created_at="t")
+    payload = gate.compare(base, [_agg() | {"checks": _checks(a=0.0)}]).as_dict()
+    json.dumps(payload)
+    entry = payload["deltas"][0]
+    assert entry["failed_checks"][0]["name"] == "a"
+    assert entry["failed_checks"][0]["before_rate"] == 1.0
+
+
+def test_aggregates_carry_check_rates_into_baselines(tmp_path: Path):
+    """Regression: baselines were saved without check data, so per-check gating saw
+    an empty baseline and reported nothing."""
+    from byoe import gate
+    from byoe.report import aggregate_runs
+
+    con = store_mod.Store(tmp_path / "a.db")
+    for passed, score in ((1, 1.0), (0, 0.5)):
+        con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=passed,
+                       score=score, cost=0.01, batch="b1",
+                       checks=json.dumps([
+                           {"name": "a", "kind": "llm_judge", "passed": bool(passed),
+                            "detail": "" if passed else "rubric line broken"},
+                           {"name": "b", "kind": "must_contain", "passed": True, "detail": ""}]))
+    aggs = aggregate_runs(con.runs(ids=[r["id"] for r in con.runs()]))
+    assert aggs[0]["checks"]["a"]["rate"] == 0.5, "aggregate must carry per-check rates"
+
+    # And that baseline can then name the check on a regression.
+    base = gate.Baseline.from_aggregates("v1", aggs, created_at="t")
+    assert base.entries[("claude:m", "c")].checks["a"]["rate"] == 0.5
+    worse = [dict(aggs[0], checks={"a": {"kind": "llm_judge", "rate": 0.0,
+                                         "detail": "rubric line broken"},
+                                   "b": {"kind": "must_contain", "rate": 1.0}})]
+    rep = gate.compare(base, worse)
+    assert [c.name for c in rep.deltas[0].failed_checks] == ["a"]
     con.close()

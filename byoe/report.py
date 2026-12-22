@@ -121,6 +121,8 @@ def human(n: float) -> str:
 
 
 def aggregate_runs(runs: Iterable[Any]) -> list[dict[str, Any]]:
+    from .store import merge_checks
+
     buckets: dict[tuple[str, str], list[Any]] = defaultdict(list)
     for r in runs:
         target = f"{r['target']}:{r['model']}" if r["model"] else r["target"]
@@ -138,6 +140,9 @@ def aggregate_runs(runs: Iterable[Any]) -> list[dict[str, Any]]:
             "cost_per_run": statistics.fmean(float(r["cost"] or 0) for r in group),
             "p50_ms": durations[len(durations) // 2] if durations else 0,
             "cache_read": sum(int(r["cache_read"] or 0) for r in group),
+            # Per-check rates travel with the aggregate so a saved baseline
+            # remembers which rubric line was healthy, not just the case score.
+            "checks": merge_checks(r["checks"] for r in group),
             "input_tokens": sum(int(r["input_tokens"] or 0) for r in group),
             "output_tokens": sum(int(r["output_tokens"] or 0) for r in group),
         })
@@ -166,7 +171,7 @@ def gate_table(report: Any, width: int = 0) -> Table:
             ("score", {"justify": "right", "width": 14, "no_wrap": True}),
             ("cost/run", {"justify": "right", "width": 19, "no_wrap": True})]
     if not narrow:
-        cols.append(("why", {"ratio": 3, "overflow": "ellipsis"}))
+        cols.append(("failing checks", {"ratio": 3, "overflow": "ellipsis"}))
     for col, kw in cols:
         t.add_column(col, **kw)
     for d in report.deltas:
@@ -187,7 +192,13 @@ def gate_table(report: Any, width: int = 0) -> Table:
                pair("score", "{:.2f}"),
                pair("cost_per_run", "${:.4f}")]
         if not narrow:
-            row.append(Text("; ".join(d.reasons) or "within tolerance", style=style))
+            broken = [c for c in d.checks if c.verdict in ("regressed", "missing")]
+            if broken:
+                lines = [f"{c.name} {c.before_rate:.0%}→{c.after_rate:.0%}"
+                         for c in broken]
+                row.append(Text(", ".join(lines), style="red"))
+            else:
+                row.append(Text("; ".join(d.reasons) or "within tolerance", style=style))
         t.add_row(*row)
     return t
 
@@ -210,8 +221,25 @@ def gate_markdown(report: Any) -> str:
         co = f"${b.cost_per_run:.4f} → ${a.cost_per_run:.4f}" if b and a else (
             f"— → ${a.cost_per_run:.4f}" if a else f"${b.cost_per_run:.4f} → —")
         note = "; ".join(d.reasons) or "within tolerance"
-        lines.append(f"| {d.verdict} | `{d.target}` | `{d.case}` | {pr} | {sc} | {co} | {note} |")
+        lines.append(f"| {d.verdict} | `{d.target}` | `{d.case}` | {pr} | {sc} | {co} | {clean(note)} |")
+
+    broken = [d for d in report.deltas if d.failed_checks]
+    if broken:
+        lines += ["", "## Failing checks", "",
+                  "| target | case | check | kind | before | after | detail |",
+                  "|---|---|---|---|---:|---:|---|"]
+        for d in broken:
+            for c in d.failed_checks:
+                before = "—" if c.before_rate is None else f"{c.before_rate:.0%}"
+                after = "—" if c.after_rate is None else f"{c.after_rate:.0%}"
+                lines.append(f"| `{d.target}` | `{d.case}` | `{c.name}` | {c.kind} | "
+                             f"{before} | {after} | {clean(c.detail)} |")
     return "\n".join(lines)
+
+
+def clean(text: str) -> str:
+    """Markdown table cells cannot contain a raw pipe or newline."""
+    return (text or "").replace("|", "\\|").replace("\n", " ").strip()
 
 
 def write_report(path, *, aggregates: list[dict[str, Any]], details: list[dict[str, Any]],
