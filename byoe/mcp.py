@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from . import __version__, adapters, cases as cases_mod, checks, pricing, signals
+from . import __version__, adapters, cases as cases_mod, checks, gate, pricing, signals
 from . import store as store_mod
 from . import targets
 
@@ -162,6 +162,30 @@ def t_run_case(a: dict[str, Any]) -> Any:
     return payload
 
 
+def t_gate(a: dict[str, Any]) -> Any:
+    """Gate the *latest runs per case* against the baseline, without re-running models."""
+    with _store(a) as st:
+        payload = st.load_baseline(str(a["baseline"])) if not Path(
+            str(a["baseline"])).expanduser().is_file() else None
+        if payload is not None:
+            baseline = gate.Baseline.load_payload(payload, name=str(a["baseline"]))
+        else:
+            baseline = gate.Baseline.load(Path(str(a["baseline"])).expanduser())
+        # One row per target x case: the most recent run for each.
+        latest = st.latest_runs()
+        result = gate.compare(baseline, latest, gate.Tolerances(
+            max_pass_drop=float(a.get("max_pass_drop") or 0.05),
+            max_cost_rise=float(a.get("max_cost_rise") or 0.25),
+            min_pass_rate=float(a.get("min_pass_rate") or 0.0),
+            ignore_cost=bool(a.get("ignore_cost"))))
+    return result.as_dict()
+
+
+def t_baselines(a: dict[str, Any]) -> Any:
+    with _store(a) as st:
+        return [dict(r) for r in st.baseline_names()]
+
+
 def t_index(a: dict[str, Any]) -> Any:
     harnesses = a.get("harness")
     paths = adapters.discover(harnesses if isinstance(harnesses, list) else
@@ -211,6 +235,15 @@ TOOLS: list[Tool] = [
          _obj({"case": {"type": "string"}, "target": {"type": "string"},
                "judge": {"type": "string"}, "traces": {"type": "string"}, "db": {"type": "string"}},
               ["case", "target"]), t_run_case),
+    Tool("byoe_gate",
+         "Compare the latest bench runs against a saved baseline; reports regressions "
+         "per target x case. Read-only.",
+         _obj({"baseline": {"type": "string",
+                            "description": "baseline name in the DB or a JSON path"},
+               "max_pass_drop": {"type": "number"}, "max_cost_rise": {"type": "number"},
+               "min_pass_rate": {"type": "number"}, "ignore_cost": {"type": "boolean"},
+               "db": {"type": "string"}}, ["baseline"]), t_gate),
+    Tool("byoe_baselines", "List saved baselines.", _obj({"db": {"type": "string"}}), t_baselines),
     Tool("byoe_index",
          "Index session files. Live/own sessions are skipped by default: indexing the "
          "session you are running in makes BYOE grade its own unfinished work.",

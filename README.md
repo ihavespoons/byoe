@@ -38,6 +38,45 @@ byoe cost --group-by project
 byoe mcp                                    # serve it to an agent over MCP
 ```
 
+## Gating a change against a baseline
+
+`bench` asks "how good is this model". `gate` asks the question you actually ask
+before swapping a model or shipping a prompt change: **did it get worse**.
+
+```bash
+# 1. record a baseline (named in the DB, and/or a portable JSON snapshot)
+byoe bench --cases cases/ --targets claude:opus-5,omp:orca/flash \
+  --reps 5 --baseline ci-2026-12 --baseline-out baselines/ci.json
+
+# 2. later: run the same suite and diff. exits 1 on regression.
+byoe gate --baseline ci-2026-12 --reps 5
+byoe gate --baseline baselines/ci.json --reps 5 --json --report gate.md
+```
+
+`gate` reuses the baseline's own targets and case list, resolved by the `slug:`
+inside each case file, so it cannot silently measure a different suite than the
+one it compares against. Tolerances:
+
+| flag | default | meaning |
+|---|---|---|
+| `--max-pass-drop` | `0.05` | absolute pass-rate drop allowed (noise) |
+| `--max-score-drop` | `0.02` | absolute mean-score drop allowed |
+| `--max-cost-rise` | `0.25` | relative cost increase allowed |
+| `--min-pass-rate` | `0` | absolute floor regardless of baseline |
+| `--ignore-cost` | off | grade quality only |
+
+Verdicts are `ok`, `improved`, `regressed`, `new` (case absent from baseline) and
+`missing`. A **missing** case fails the gate: deleting a case is the quietest way
+to make a suite look healthy. New cases are reported but do not fail.
+
+```bash
+byoe baselines                  # list; --remove NAME
+byoe gate --baseline ci-2026-12 --save-baseline ci-2026-12   # accept current as new baseline
+```
+
+Exit codes: `0` no regression, `1` regression (CI-ready), `2` misconfiguration
+(baseline or case files not found).
+
 ## What it finds
 
 | signal | what it means | why it matters |
@@ -146,8 +185,8 @@ cheaper model is actually cheaper.
 | piece | why |
 |---|---|
 | **Finding clustering** | group the same failure across sessions before drafting, so one case covers forty transcripts |
+| **Per-check gate detail** | `gate` compares pass rate and score; wire it down to individual check names so a regression names the failing rubric |
 | **More harnesses** | Codex (`~/.codex/sessions`), opencode, Cursor: adapters are ~200 lines each behind `model.Session` |
-| **Corpus-wide regression gate** | `byoe gate --baseline runs.json --max-regression 5%` for CI on a prompt or harness change |
 | **Finding dedupe / clustering** | the same failure recurs across sessions; cluster by embedding so you draft one case, not forty |
 | **Rubric review UI** | `byoe cases --edit` with the evidence beside the rubric, since rubric quality is where evals go wrong |
 | **Withheld-test export** | emit cases as `pytest` + `inspect_ai` + raw JSONL so they drop into an existing eval harness |

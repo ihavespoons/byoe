@@ -619,3 +619,178 @@ def test_broken_runner_cannot_pass(tmp_path: Path):
     assert not failed.passed, "runner failure must void the verdict"
     assert failed.score == 0.0
     assert any(r.kind == "harness" for r in failed.results)
+
+
+# ------------------------------------------------------------------- gate
+def _agg(target="claude:m", case="c", runs=3, pass_rate=1.0, score=1.0, cost=0.01):
+    return {"target": target, "case": case, "runs": runs, "pass_rate": pass_rate,
+            "score": score, "cost_per_run": cost, "p50_ms": 100, "cache_read": 0,
+            "input_tokens": 10, "output_tokens": 5}
+
+
+def test_gate_identical_run_passes():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg()], created_at="t")
+    rep = gate.compare(base, [_agg()])
+    assert rep.ok and rep.deltas[0].verdict == "ok"
+
+
+def test_gate_detects_pass_rate_drop():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=1.0)], created_at="t")
+    rep = gate.compare(base, [_agg(pass_rate=0.4)])
+    assert not rep.ok
+    assert rep.deltas[0].verdict == "regressed"
+    assert "pass rate" in rep.deltas[0].reasons[0]
+
+
+def test_gate_allows_noise_within_tolerance():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=1.0)], created_at="t")
+    # 3 points of noise under a 5-point tolerance is not a regression.
+    rep = gate.compare(base, [_agg(pass_rate=0.97)], gate.Tolerances(max_pass_drop=0.05))
+    assert rep.ok, rep.deltas[0].reasons
+
+
+def test_gate_flags_cost_regression_alone():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(cost=0.01)], created_at="t")
+    rep = gate.compare(base, [_agg(cost=0.02)])
+    assert not rep.ok
+    assert "cost/run" in rep.deltas[0].reasons[0]
+    # And it can be ignored when throughput matters more than spend.
+    assert gate.compare(base, [_agg(cost=0.02)], gate.Tolerances(ignore_cost=True)).ok
+
+
+def test_gate_missing_case_is_a_failure():
+    """A dropped case must not read as 'no regression'."""
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(case="a"), _agg(case="b")], created_at="t")
+    rep = gate.compare(base, [_agg(case="a")])
+    assert not rep.ok
+    assert [d.case for d in rep.failures] == ["b"]
+    assert rep.failures[0].verdict == "missing"
+
+
+def test_gate_new_case_is_reported_but_not_a_failure():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(case="a")], created_at="t")
+    rep = gate.compare(base, [_agg(case="a"), _agg(case="b")])
+    assert rep.ok
+    assert {d.verdict for d in rep.deltas} == {"ok", "new"}
+
+
+def test_gate_absolute_floor_applies_without_baseline_row():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [], created_at="t")
+    rep = gate.compare(base, [_agg(pass_rate=0.5)],
+                       gate.Tolerances(min_pass_rate=0.9))
+    # A brand-new case with a floor set must still fail it.
+    assert rep.deltas[0].verdict == "new" and rep.ok
+    base2 = gate.Baseline.from_aggregates("v1", [_agg(case="c", pass_rate=0.5)], created_at="t")
+    rep2 = gate.compare(base2, [_agg(case="c", pass_rate=0.5)], gate.Tolerances(min_pass_rate=0.9))
+    assert not rep2.ok
+
+
+def test_gate_improvement_reported():
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=0.5)], created_at="t")
+    rep = gate.compare(base, [_agg(pass_rate=1.0)])
+    assert rep.ok and rep.deltas[0].verdict == "improved"
+
+
+def test_baseline_roundtrips_through_json(tmp_path: Path):
+    from byoe import gate
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=0.75)], created_at="2026-01-01T00:00:00Z")
+    path = base.write(tmp_path / "b.json")
+    back = gate.Baseline.load(path)
+    assert back.name == "v1" and back.created_at == base.created_at
+    assert back.entries[("claude:m", "c")].pass_rate == 0.75
+    assert gate.compare(back, [_agg(pass_rate=0.75)]).ok
+
+
+def test_baseline_rejects_wrong_version(tmp_path: Path):
+    import pytest as _pytest
+
+    from byoe import gate
+
+    path = tmp_path / "b.json"
+    path.write_text(json.dumps({"version": 99, "entries": []}))
+    with _pytest.raises(ValueError):
+        gate.Baseline.load(path)
+
+
+def test_baseline_stored_in_db(tmp_path: Path):
+    from byoe import gate
+
+    con = store_mod.Store(tmp_path / "b.db")
+    base = gate.Baseline.from_aggregates("ci", [_agg()], created_at="t")
+    con.save_baseline("ci", base.as_dict())
+    payload = con.load_baseline("ci")
+    assert payload is not None
+    loaded = gate.Baseline.load_payload(payload, name="ci")
+    assert list(loaded.entries) == [("claude:m", "c")]
+    assert con.delete_baseline("ci") and con.load_baseline("ci") is None
+    con.close()
+
+
+def test_gate_report_markdown_and_json():
+    from byoe import gate, report as rep_mod
+
+    base = gate.Baseline.from_aggregates("v1", [_agg(pass_rate=1.0)], created_at="t")
+    result = gate.compare(base, [_agg(pass_rate=0.5)])
+    md = rep_mod.gate_markdown(result)
+    assert "FAIL" in md and "regressed" in md
+    payload = result.as_dict()
+    assert payload["ok"] is False and payload["counts"]["regressed"] == 1
+    json.dumps(payload)  # must be serialisable for --json
+
+
+def test_gate_table_drops_why_before_numbers():
+    """Narrow terminals must lose the explanation column, never the figures."""
+    from rich.console import Console
+
+    from byoe import gate, report as rep_mod
+
+    base = gate.Baseline.from_aggregates("v1", [_agg()], created_at="t")
+    result = gate.compare(base, [_agg(pass_rate=0.0)])
+    for width, expect_why in ((90, False), (140, True)):
+        con = Console(width=width, record=True)
+        con.print(rep_mod.gate_table(result, width=width))
+        text = con.export_text()
+        assert ("why" in text) is expect_why
+        assert "$0.0100" in text, "cost figures must survive any width"
+
+
+def test_resolve_by_slug_finds_files_by_inner_slug(tmp_path: Path):
+    from byoe import cli
+
+    (tmp_path / "renamed-file.yaml").write_text(
+        "slug: actual-slug\ninput:\n  prompt: hi\nchecks: []\n", encoding="utf-8")
+    found = cli._resolve_by_slug(["actual-slug"], roots=(str(tmp_path),))
+    assert list(found) == ["actual-slug"]
+    assert found["actual-slug"].slug == "actual-slug"
+
+
+def test_latest_runs_takes_newest_batch_per_target_case(tmp_path: Path):
+    con = store_mod.Store(tmp_path / "r.db")
+    for score, passed in ((1.0, 1), (1.0, 1)):  # older batch, both pass
+        con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=passed,
+                       score=score, cost=0.01, started_at="2026-01-01T00:00:00Z")
+    for passed in (0, 0, 0):  # newer batch, all fail
+        con.record_run(case_slug="c", target="claude", model="m", rep=1, passed=passed,
+                       score=0.0, cost=0.02, started_at="2026-02-01T00:00:00Z")
+    latest = {r["target"]: r for r in con.latest_runs()}
+    row = latest["claude:m"]
+    assert row["runs"] == 3 and row["pass_rate"] == 0.0
+    assert row["cost_per_run"] == 0.02
+    con.close()

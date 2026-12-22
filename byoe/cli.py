@@ -11,7 +11,8 @@ import sys
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import adapters, cases as cases_mod, checks, pricing, report, signals, store as store_mod, targets
+from . import adapters, cases as cases_mod, checks, gate, pricing, report, signals
+from . import store as store_mod, targets
 from . import refine as refine_mod
 from .judge import Judge
 
@@ -207,6 +208,32 @@ def _load_cases(pattern: str) -> list[cases_mod.Case]:
     return out
 
 
+def _resolve_by_slug(slugs: Sequence[str],
+                    roots: Sequence[str] = (".", "cases")) -> dict[str, "cases_mod.Case"]:
+    """Find case files whose filename or `slug:` field matches one of `slugs`."""
+    wanted = set(slugs)
+    out: dict[str, cases_mod.Case] = {}
+    for root in roots:
+        base = Path(root)
+        if not base.is_dir():
+            continue
+        for path in sorted(base.glob("*.yaml")):
+            stem = path.stem
+            if stem in wanted and stem not in out:
+                out[stem] = cases_mod.Case.load(path)
+                continue
+            # Filenames drift (drafted cases get suffixes); the slug is authoritative.
+            try:
+                case = cases_mod.Case.load(path)
+            except Exception:
+                continue
+            if case.slug in wanted and case.slug not in out:
+                out[case.slug] = case
+        if len(out) == len(wanted):
+            break
+    return out
+
+
 def _judge_for(args: argparse.Namespace) -> Judge | None:
     if getattr(args, "no_judge", False):
         return None
@@ -276,6 +303,24 @@ def cmd_bench(args: argparse.Namespace) -> int:
         path = Path(args.out).expanduser()
         path.write_text(report.bench_markdown(aggregates, details), encoding="utf-8")
         con.print(f"report: {path}")
+    if args.baseline or args.baseline_out:
+        baseline = gate.Baseline.from_aggregates(args.baseline or "default", aggregates)
+        if args.baseline:
+            with _store(args) as st:
+                st.save_baseline(args.baseline, baseline.as_dict())
+            con.print(f"baseline saved: [bold]{args.baseline}[/bold]")
+        if args.baseline_out:
+            path = baseline.write(Path(args.baseline_out).expanduser())
+            con.print(f"baseline written: {path}")
+    if args.gate:
+        with _store(args) as st:
+            baseline = _load_baseline(st, args.gate)
+        report_obj = gate.compare(baseline, aggregates, _tolerances(args))
+        con.print(report.gate_table(report_obj, width=con.width or 0))
+        if not report_obj.ok:
+            con.print(f"[bold red]gate failed[/bold red] · "
+                      f"{len(report_obj.failures)} regression(s) vs {baseline.name}")
+            return 1
     return 0
 
 
@@ -336,6 +381,112 @@ def _execute(case_list: Sequence[cases_mod.Case], target_list: Sequence[targets.
         aggregates = report.aggregate_runs(st.runs(ids=run_ids))
     wanted = {c.slug for c in case_list}
     return [a for a in aggregates if a["case"] in wanted], details
+
+
+def _tolerances(args: argparse.Namespace) -> gate.Tolerances:
+    return gate.Tolerances(
+        max_pass_drop=args.max_pass_drop,
+        max_score_drop=args.max_score_drop,
+        max_cost_rise=args.max_cost_rise,
+        min_pass_rate=args.min_pass_rate,
+        ignore_cost=args.ignore_cost,
+    )
+
+
+def _load_baseline(st: store_mod.Store, spec: str) -> gate.Baseline:
+    """A baseline is either a JSON file or a name stored in the index."""
+    path = Path(spec).expanduser()
+    if path.is_file():
+        return gate.Baseline.load(path)
+    payload = st.load_baseline(spec)
+    if payload is None:
+        names = [r["name"] for r in st.baseline_names()]
+        hint = f"; known: {', '.join(names)}" if names else "; none saved yet"
+        raise SystemExit(f"no baseline {spec!r} (not a file, not in the DB){hint}")
+    return gate.Baseline.load_payload(payload, name=spec)
+
+
+def _targets_from_baseline(baseline: gate.Baseline) -> str:
+    seen: list[str] = []
+    for entry in baseline.entries.values():
+        if entry.target not in seen:
+            seen.append(entry.target)
+    return ",".join(seen)
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    con = report.console(stderr=bool(args.json))
+    tolerances = _tolerances(args)
+    with _store(args) as st:
+        baseline = _load_baseline(st, args.baseline)
+        # Default to the same targets the baseline was measured on.
+        specs = args.targets or _targets_from_baseline(baseline)
+        if not specs:
+            print("baseline names no targets; pass --targets", file=sys.stderr)
+            return 2
+        target_list = [targets.Target.parse(t.strip()) for t in specs.split(",")]
+        if args.cases:
+            case_list = _load_cases(args.cases)
+        else:
+            # Rebuild the suite from the baseline itself: match each slug to a case
+            # file (by filename or by the `slug:` inside), so a gate needs no --cases
+            # and cannot silently run a different set than the baseline measured.
+            wanted = sorted({e.case for e in baseline.entries.values()})
+            found = _resolve_by_slug(wanted)
+            missing = [slug for slug in wanted if slug not in found]
+            if missing:
+                print(f"cannot find case files for {missing}; pass --cases", file=sys.stderr)
+                return 2
+            case_list = [found[slug] for slug in wanted]
+        if not case_list:
+            print(f"no cases matched {cases_arg!r}", file=sys.stderr)
+            return 1
+        judge = _judge_for(args)
+        trace_dir = Path(args.traces).expanduser() if args.traces else Path("traces")
+        aggregates, details = _execute(case_list, target_list, args.reps, judge, trace_dir, args)
+        if args.save_baseline:
+            updated = gate.Baseline.from_aggregates(args.save_baseline, aggregates)
+            st.save_baseline(args.save_baseline, updated.as_dict())
+            con.print(f"baseline updated: [bold]{args.save_baseline}[/bold]")
+            return 0
+        result = gate.compare(baseline, aggregates, tolerances)
+
+    if args.json:
+        print(report.dump_json(result.as_dict()))
+    con.print(report.gate_table(result, width=con.width or 0))
+    if args.report:
+        path = Path(args.report).expanduser()
+        path.write_text(report.gate_markdown(result), encoding="utf-8")
+        con.print(f"report: {path}")
+    if result.failures:
+        con.print(f"[bold red]gate failed[/bold red] · {len(result.failures)} regression(s) "
+                  f"vs [bold]{baseline.name}[/bold]")
+        return 1
+    con.print(f"[green]gate passed[/green] · no regression vs {baseline.name}")
+    return 0
+
+
+def cmd_baselines(args: argparse.Namespace) -> int:
+    con = report.console(stderr=bool(args.json))
+    with _store(args) as st:
+        if args.remove:
+            removed = st.delete_baseline(args.remove)
+            print(f"removed {args.remove!r}" if removed else f"no baseline {args.remove!r}")
+            return 0 if removed else 1
+        rows = st.baseline_names()
+    if args.json:
+        print(report.dump_json([dict(r) for r in rows]))
+        return 0
+    if not rows:
+        print("no baselines saved (byoe bench --baseline NAME)")
+        return 0
+    t = report.Table(title="saved baselines")
+    t.add_column("name")
+    t.add_column("created")
+    for r in rows:
+        t.add_row(r["name"], r["created_at"])
+    con.print(t)
+    return 0
 
 
 # ---------------------------------------------------------------------- cost
@@ -470,7 +621,38 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--report", help="write a markdown report")
         else:
             sp.add_argument("--out", help="write a markdown report")
+            sp.add_argument("--baseline", help="save this run as a named baseline")
+            sp.add_argument("--baseline-out", help="also write this run as a baseline JSON")
+            sp.add_argument("--gate", help="compare against this baseline (name or JSON path)")
         sp.set_defaults(func=fn)
+
+    # ---- gate
+    g = sub.add_parser("gate", help="diff a run against a baseline, exit 1 on regression")
+    g.add_argument("--baseline", required=True, help="baseline name (in DB) or JSON path")
+    g.add_argument("--cases", help="cases to run (omit to reuse the baseline's own labels)")
+    g.add_argument("--targets", help="comma list of harness:model (default: baseline's targets)")
+    g.add_argument("--reps", type=int, default=1)
+    g.add_argument("--judge", help="judge target, e.g. claude:claude-haiku-5-5")
+    g.add_argument("--no-judge", action="store_true")
+    g.add_argument("--traces")
+    g.add_argument("--keep-workspace", action="store_true")
+    g.add_argument("--max-pass-drop", type=float, default=0.05,
+                   help="allowed absolute pass-rate drop (default 0.05)")
+    g.add_argument("--max-score-drop", type=float, default=0.02)
+    g.add_argument("--max-cost-rise", type=float, default=0.25,
+                   help="allowed relative cost increase (default 0.25 = 25%%)")
+    g.add_argument("--min-pass-rate", type=float, default=0.0,
+                   help="absolute floor regardless of baseline")
+    g.add_argument("--ignore-cost", action="store_true")
+    g.add_argument("--json", action="store_true")
+    g.add_argument("--report", help="write a markdown gate report")
+    g.add_argument("--save-baseline", help="update the baseline with this run instead")
+    g.set_defaults(func=cmd_gate)
+
+    bl = sub.add_parser("baselines", help="list or remove saved baselines")
+    bl.add_argument("--remove", help="delete this baseline")
+    bl.add_argument("--json", action="store_true")
+    bl.set_defaults(func=cmd_baselines)
 
     ct = sub.add_parser("cost", help="cost/token rollups from the corpus")
     ct.add_argument("--group-by", default="project",

@@ -145,6 +145,13 @@ CREATE TABLE IF NOT EXISTS runs (
   started_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runs_case ON runs(case_slug, target);
+
+-- Named baselines live in the same DB so `gate` works without a checked-in file.
+CREATE TABLE IF NOT EXISTS baselines (
+  name        TEXT PRIMARY KEY,
+  payload     TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
 """
 
 
@@ -407,6 +414,62 @@ class Store:
 
     def cases(self) -> list[sqlite3.Row]:
         return list(self.db.execute("SELECT * FROM cases ORDER BY created_at DESC"))
+
+    def latest_runs(self) -> list[dict[str, Any]]:
+        """Aggregate the newest bench session per target x case.
+
+        A "session" is everything sharing the latest `started_at` batch: runs are
+        inserted per case as they finish, so the batch timestamp groups them.
+        """
+        rows = self.db.execute(
+            """
+            SELECT case_slug, target, model, started_at FROM runs
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        newest: dict[tuple[str, str], str] = {}
+        for r in rows:
+            key = (f"{r['target']}:{r['model']}" if r["model"] else r["target"],
+                   r["case_slug"])
+            newest.setdefault(key, r["started_at"])
+        out: list[dict[str, Any]] = []
+        for (target, case), stamp in newest.items():
+            batch = self.db.execute(
+                """SELECT COUNT(*) n, SUM(passed) ok, AVG(score) score, AVG(cost) cost
+                   FROM runs WHERE case_slug = ? AND started_at = ?
+                     AND (? = target OR target || ':' || model = ?)""",
+                (case, stamp, target, target),
+            ).fetchone()
+            if not batch or not batch["n"]:
+                continue
+            out.append({
+                "target": target, "case": case, "runs": int(batch["n"]),
+                "pass_rate": (batch["ok"] or 0) / batch["n"],
+                "score": float(batch["score"] or 0.0),
+                "cost_per_run": float(batch["cost"] or 0.0),
+            })
+        return out
+
+    def save_baseline(self, name: str, payload: dict[str, Any]) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO baselines (name, payload, created_at) VALUES (?,?,?)",
+            (name, json.dumps(payload, ensure_ascii=False), now()),
+        )
+        self.db.commit()
+
+    def load_baseline(self, name: str) -> dict[str, Any] | None:
+        row = self.db.execute(
+            "SELECT payload FROM baselines WHERE name = ?", (name,)).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def baseline_names(self) -> list[sqlite3.Row]:
+        return list(self.db.execute(
+            "SELECT name, created_at FROM baselines ORDER BY created_at DESC"))
+
+    def delete_baseline(self, name: str) -> bool:
+        cur = self.db.execute("DELETE FROM baselines WHERE name = ?", (name,))
+        self.db.commit()
+        return bool(cur.rowcount)
 
     def record_run(self, **kw: Any) -> int:
         """Insert one run and return its row id, so a bench can aggregate only its own."""

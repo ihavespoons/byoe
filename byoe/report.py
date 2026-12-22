@@ -9,6 +9,7 @@ from typing import Any, Iterable, Sequence
 
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 __all__ = ["Console", "Table", "console", "findings_table", "findings_markdown", "human",
            "bench_table", "matrix_table", "aggregate_runs", "write_report", "bench_markdown",
@@ -141,6 +142,76 @@ def aggregate_runs(runs: Iterable[Any]) -> list[dict[str, Any]]:
             "output_tokens": sum(int(r["output_tokens"] or 0) for r in group),
         })
     return out
+
+
+VERDICT_STYLE = {
+    "regressed": ("✗ regressed", "bold red"),
+    "improved": ("↑ improved", "green"),
+    "new": ("+ new", "cyan"),
+    "missing": ("? missing", "yellow"),
+    "ok": ("= ok", "dim"),
+}
+
+
+def gate_table(report: Any, width: int = 0) -> Table:
+    sub = getattr(report, "baseline", None)
+    t = Table(title=f"byoe gate · baseline {getattr(sub, 'name', '?')}", expand=True)
+    # Numeric pairs are the payload and never shrink; the free-text columns are
+    # dropped from the right when the terminal is narrow (`--json`/markdown for full).
+    narrow = 0 < width < 110
+    cols = [("verdict", {"width": 12, "no_wrap": True}),
+            ("target", {"ratio": 2, "no_wrap": True, "overflow": "ellipsis"}),
+            ("case", {"ratio": 2, "no_wrap": True, "overflow": "ellipsis"}),
+            ("pass", {"justify": "right", "width": 14, "no_wrap": True}),
+            ("score", {"justify": "right", "width": 14, "no_wrap": True}),
+            ("cost/run", {"justify": "right", "width": 19, "no_wrap": True})]
+    if not narrow:
+        cols.append(("why", {"ratio": 3, "overflow": "ellipsis"}))
+    for col, kw in cols:
+        t.add_column(col, **kw)
+    for d in report.deltas:
+        label, style = VERDICT_STYLE.get(d.verdict, (d.verdict, ""))
+        before, after = d.before, d.after
+
+        def pair(attr: str, fmt: str) -> str:
+            b = getattr(before, attr) if before else None
+            a = getattr(after, attr) if after else None
+            if b is None:
+                return f"— → {fmt.format(a)}"
+            if a is None:
+                return f"{fmt.format(b)} → —"
+            return f"{fmt.format(b)} → {fmt.format(a)}"
+
+        row = [label, d.target, d.case,
+               pair("pass_rate", "{:.0%}"),
+               pair("score", "{:.2f}"),
+               pair("cost_per_run", "${:.4f}")]
+        if not narrow:
+            row.append(Text("; ".join(d.reasons) or "within tolerance", style=style))
+        t.add_row(*row)
+    return t
+
+
+def gate_markdown(report: Any) -> str:
+    lines = [f"# BYOE gate · baseline `{report.baseline.name}`", ""]
+    status = "PASS" if report.ok else "FAIL"
+    counts = ", ".join(f"{n} {k}" for k, n in sorted(report.counts().items()))
+    lines += [f"**{status}** — {counts}", ""]
+    if not report.deltas:
+        return "\n".join(lines + ["No comparable runs."])
+    lines += ["| verdict | target | case | pass | score | cost/run | note |",
+              "|---|---|---|---:|---:|---:|---|"]
+    for d in report.deltas:
+        b, a = d.before, d.after
+        pr = f"{b.pass_rate:.0%} → {a.pass_rate:.0%}" if b and a else (
+            f"— → {a.pass_rate:.0%}" if a else f"{b.pass_rate:.0%} → —")
+        sc = f"{b.score:.2f} → {a.score:.2f}" if b and a else (
+            f"— → {a.score:.2f}" if a else f"{b.score:.2f} → —")
+        co = f"${b.cost_per_run:.4f} → ${a.cost_per_run:.4f}" if b and a else (
+            f"— → ${a.cost_per_run:.4f}" if a else f"${b.cost_per_run:.4f} → —")
+        note = "; ".join(d.reasons) or "within tolerance"
+        lines.append(f"| {d.verdict} | `{d.target}` | `{d.case}` | {pr} | {sc} | {co} | {note} |")
+    return "\n".join(lines)
 
 
 def write_report(path, *, aggregates: list[dict[str, Any]], details: list[dict[str, Any]],
